@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>离线手册挂载卷</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171e26; --line: #2a3542; --text: #d9e1ea;
+    --dim: #8796a8; --accent: #4fb3ff; --ok: #4cc38a; --bad: #ff6b6b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 20px 24px 12px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0 0 4px; font-size: 19px; font-weight: 600; }
+  .sub { color: var(--dim); font-size: 12.5px; }
+  main { padding: 18px 24px 60px; max-width: 1180px; }
+  .stats { display: flex; gap: 12px; flex-wrap: wrap; margin: 0 0 18px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+          padding: 10px 14px; min-width: 170px; }
+  .stat .k { color: var(--dim); font-size: 11.5px; text-transform: uppercase;
+             letter-spacing: .04em; }
+  .stat .v { font: 600 17px/1.4 var(--mono); margin-top: 3px; }
+  .stat .v small { color: var(--dim); font-weight: 400; font-size: 11.5px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+            padding: 16px 18px; margin-bottom: 18px; }
+  h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+          gap: 10px 14px; align-items: end; }
+  label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  input[type=text], input[type=number], input[type=file] {
+    width: 100%; background: #0c1116; border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 7px 9px; font: 13px var(--mono); }
+  input[type=file] { padding: 5px; }
+  button { background: var(--accent); color: #04121e; border: 0; border-radius: 6px;
+           padding: 8px 15px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--dim); border: 1px solid var(--line); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .msg { margin-top: 12px; font: 12.5px var(--mono); white-space: pre-wrap;
+         border-left: 3px solid var(--line); padding-left: 10px; color: var(--dim); }
+  .msg.ok { border-color: var(--ok); color: var(--ok); }
+  .msg.bad { border-color: var(--bad); color: var(--bad); }
+  .mount { border: 1px solid var(--line); border-radius: 8px; margin-top: 12px;
+           overflow: hidden; }
+  .mount-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+                padding: 11px 14px; background: #131a21; }
+  .mount-head .name { font: 600 14px var(--mono); }
+  .tag { font: 11px var(--mono); padding: 2px 7px; border-radius: 999px;
+         border: 1px solid var(--line); color: var(--dim); }
+  .tag.ver { color: var(--accent); border-color: #235068; }
+  .spacer { flex: 1; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 14px; border-top: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; font-size: 11.5px; text-transform: uppercase;
+       letter-spacing: .03em; background: #131a21; }
+  td.num { font: 12px var(--mono); text-align: right; white-space: nowrap; }
+  td.path { font: 12px var(--mono); word-break: break-all; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .empty { color: var(--dim); font-size: 13px; padding: 6px 0; }
+  .preview { margin-top: 10px; border: 1px solid var(--line); border-radius: 8px;
+             background: #0c1116; padding: 10px 12px; display: none; }
+  .preview pre { margin: 0; max-height: 300px; overflow: auto; font: 12px/1.5 var(--mono);
+                 white-space: pre-wrap; word-break: break-word; color: #b9c7d6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>离线手册挂载卷</h1>
+  <div class="sub">持久卷免解包挂载 · 上传前全量校验 · 换版与下载排空</div>
+</header>
+<main>
+  <div class="stats" id="stats"></div>
+
+  <section>
+    <h2>挂载 / 换版上传</h2>
+    <form id="upload-form">
+      <div class="grid">
+        <div>
+          <label for="mount-name">挂载名</label>
+          <input id="mount-name" type="text" placeholder="manual-v1" required
+                 pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}">
+        </div>
+        <div>
+          <label for="request-id">请求号（同号原样重交返原发布号）</label>
+          <input id="request-id" type="text" placeholder="req-0001" required>
+        </div>
+        <div>
+          <label for="limit">解压上限（字节，全部条目累计）</label>
+          <input id="limit" type="number" min="0" step="1" value="536870912">
+        </div>
+        <div>
+          <label for="package">.zip 包</label>
+          <input id="package" type="file" accept=".zip,application/zip" required>
+        </div>
+      </div>
+      <div class="row">
+        <button id="upload-btn" type="submit">上传并挂载</button>
+        <button id="refresh-btn" class="ghost" type="button">刷新</button>
+        <span class="sub">小于 64 MiB · 仅存储 / Deflate · 无加密与数据描述符</span>
+      </div>
+    </form>
+    <div class="msg" id="upload-msg"></div>
+  </section>
+
+  <section>
+    <h2>当前挂载</h2>
+    <div id="mounts"><div class="empty">加载中…</div></div>
+    <div class="preview" id="preview-box">
+      <div class="row" style="margin:0 0 8px">
+        <strong id="preview-title" style="font:600 12.5px var(--mono)"></strong>
+        <span class="spacer"></span>
+        <button class="ghost" id="preview-close" type="button">关闭</button>
+      </div>
+      <pre id="preview-body"></pre>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const fmt = (n) => {
+  if (n === null || n === undefined) return "—";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0, v = Number(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(v < 10 ? 2 : 1) : v) + " " + u[i];
+};
+const esc = (s) => String(s).replace(/[&<>"']/g, c => (
+  {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fileUrl = (m, p, kind) =>
+  `/mnt/${encodeURIComponent(m)}/${kind}/${p.split("/").map(encodeURIComponent).join("/")}`;
+
+function stats(d) {
+  const mounts = d.mounts || [];
+  const active = d.active_bytes ?? 0;
+  const volume = d.volume_bytes ?? 0;
+  const files = mounts.reduce((a, m) => a + (m.file_count || 0), 0);
+  const ratio = active ? ((volume / active) * 100).toFixed(1) + "%" : "—";
+  $("#stats").innerHTML = [
+    ["挂载数", mounts.length],
+    ["发布号", "g" + (d.generation ?? 0)],
+    ["活跃包总长", fmt(active)],
+    ["卷总字节", fmt(volume)],
+    ["卷/活跃", ratio],
+    ["文件总数", files],
+  ].map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join("");
+}
+
+function fileTable(m) {
+  const files = (m.files || []).filter(f => !f.dir);
+  if (!files.length) return `<div class="empty" style="padding:10px 14px">空包</div>`;
+  const rows = files.map(f => `
+    <tr>
+      <td class="path">${esc(f.name)}</td>
+      <td class="num">${fmt(f.size)}</td>
+      <td class="num">${fmt(f.compressed_size)}</td>
+      <td class="num">${f.method === 0 ? "存储" : "Deflate"}</td>
+      <td class="num">${("0000000" + (f.crc32 >>> 0).toString(16)).slice(-8)}</td>
+      <td class="num">
+        <a href="${fileUrl(m.name, f.name, "preview")}" data-preview="${esc(m.name)}|${esc(f.name)}">预览</a>
+        &nbsp;<a href="${fileUrl(m.name, f.name, "file")}" download="${esc(f.name.split("/").pop())}">下载</a>
+      </td>
+    </tr>`).join("");
+  return `<table>
+    <thead><tr><th>路径</th><th style="text-align:right">解压大小</th>
+      <th style="text-align:right">压缩大小</th><th style="text-align:right">方法</th>
+      <th style="text-align:right">CRC32</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function render(d) {
+  stats(d);
+  const mounts = d.mounts || [];
+  if (!mounts.length) {
+    $("#mounts").innerHTML = `<div class="empty">尚未挂载任何包</div>`;
+    return;
+  }
+  $("#mounts").innerHTML = mounts.map(m => `
+    <div class="mount" data-name="${esc(m.name)}">
+      <div class="mount-head">
+        <span class="name">${esc(m.name)}</span>
+        <span class="tag ver">发布号 ${m.version}</span>
+        <span class="tag">包 ${fmt(m.package_size)}</span>
+        <span class="tag">${m.file_count} 个文件</span>
+        <span class="tag">解压 ${fmt(m.total_uncompressed)}</span>
+        <span class="tag">${esc(m.package_id.slice(0, 12))}…</span>
+        <span class="spacer"></span>
+        <button class="ghost" data-unmount="${esc(m.name)}">卸载</button>
+      </div>
+      ${fileTable(m)}
+    </div>`).join("");
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/mounts", {cache: "no-store"});
+    const j = await r.json();
+    if (j.ok) render(j.data); else showMsg("bad", j.error?.message || "加载失败");
+  } catch (e) { showMsg("bad", "无法连接服务: " + e); }
+}
+
+function showMsg(kind, text) {
+  const el = $("#upload-msg");
+  el.className = "msg " + (kind || "");
+  el.textContent = text;
+}
+
+$("#upload-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const name = $("#mount-name").value.trim();
+  const requestId = $("#request-id").value.trim();
+  const limit = $("#limit").value.trim();
+  const file = $("#package").files[0];
+  if (!name || !requestId || !file) { showMsg("bad", "请填写挂载名、请求号并选择 zip 包"); return; }
+  const btn = $("#upload-btn");
+  btn.disabled = true;
+  btn.textContent = "校验并挂载…";
+  showMsg("", `上传 ${file.name}（${fmt(file.size)}）…`);
+  try {
+    const r = await fetch(`/mnt/${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/zip",
+        "X-Request-Id": requestId,
+        "X-Max-Uncompressed": limit || "0",
+      },
+      body: file,
+    });
+    let j = null;
+    try { j = await r.json(); } catch (_) {}
+    if (r.ok && j && j.ok) {
+      const d = j.data;
+      const verb = d.replayed ? "请求号重交，返回原发布号"
+                 : d.created_mount ? "已新建挂载" : "已热换版";
+      showMsg("ok", `${verb}：${d.name} 发布号 ${d.version}，${d.files.length} 个文件，包长 ${fmt(d.package_size)}`);
+      await refresh();
+    } else {
+      const err = j && j.error ? j.error : {message: "HTTP " + r.status};
+      showMsg("bad", `拒收：${err.code || "error"}；${err.message}` +
+        (err.offset !== undefined ? `\n字节偏移：${err.offset}` : "") +
+        (err.reason ? `\n${err.reason}` : ""));
+    }
+  } catch (e) {
+    showMsg("bad", "上传失败: " + e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "上传并挂载";
+  }
+});
+
+$("#refresh-btn").addEventListener("click", refresh);
+
+document.addEventListener("click", async (ev) => {
+  const un = ev.target.closest("[data-unmount]");
+  if (un) {
+    const name = un.getAttribute("data-unmount");
+    un.disabled = true;
+    try {
+      const r = await fetch(`/mnt/${encodeURIComponent(name)}`, {method: "DELETE"});
+      const j = await r.json();
+      if (!j.ok) showMsg("bad", `卸载失败：${j.error?.message || r.status}`);
+      else showMsg("ok", `已卸载 ${name}`);
+    } catch (e) { showMsg("bad", "卸载失败: " + e); }
+    await refresh();
+    return;
+  }
+  const pv = ev.target.closest("[data-preview]");
+  if (pv) {
+    ev.preventDefault();
+    const [mname, fpath] = pv.getAttribute("data-preview").split("|");
+    try {
+      const r = await fetch(fileUrl(mname, fpath, "preview"));
+      const box = $("#preview-box");
+      $("#preview-title").textContent = `${mname} / ${fpath}`;
+      if (!r.ok) {
+        const j = await r.json().catch(() => null);
+        $("#preview-body").textContent = "预览失败：" + (j?.error?.message || r.status);
+      } else {
+        $("#preview-body").textContent = await r.text();
+      }
+      box.style.display = "block";
+      box.scrollIntoView({behavior: "smooth", block: "nearest"});
+    } catch (e) { showMsg("bad", "预览失败: " + e); }
+  }
+});
+
+$("#preview-close").addEventListener("click", () => {
+  $("#preview-box").style.display = "none";
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
