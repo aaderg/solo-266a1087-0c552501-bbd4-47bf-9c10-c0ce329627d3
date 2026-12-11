@@ -1,18 +1,22 @@
-"""Crash-safe volume storage and publish numbering.
+"""Crash-safe volume storage, publish numbering and shared package indexes.
 
 Layout under ``VOLUME_ROOT``::
 
-    state.json            committed mount table and publish counter
-    packages/<sha>.zip    immutable, content-addressed validated packages
-    tmp/                  in-progress uploads (removed at startup)
+    state.json            committed mount table, request log and publish counter
+    packages/<sha>.zip    immutable, content-addressed validated package blobs
+    packages/<sha>.idx    compressed entry sidecar (kept after blob reclamation
+                          so a request id can still replay its full listing)
+    tmp/                  in-progress uploads (swept at startup)
 
-A package is written and fsynced before the state that references it is
-atomically replaced.  A crash therefore leaves either the previous state or
-the new one, never a mount pointing at a partial file; orphan blobs and
-temporary uploads are swept at startup.
+Durability order: package blob fsync -> index sidecar fsync -> atomic
+``state.json`` replace.  A hard kill therefore never exposes an uncommitted
+mount; on restart only confirmed state is rebuilt and orphans are swept.
 
-Readers pin the package they stream from, so a hot swap or unmount unlinks
-the old blob only after every in-flight download has drained.
+Memory model: every distinct package owns one compact
+:class:`~index.PackageIndex` (fixed-width arrays plus one shared names blob);
+mounts merely reference it.  Mount summaries and status are O(number of
+mounts), never O(number of files).  Reclaiming a package blob leaves only its
+small sidecar, which bounds the volume at the in-use package set.
 """
 
 from __future__ import annotations
@@ -23,12 +27,24 @@ import os
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 
-from zipcheck import Archive, ZipReject, parse, validate
+from index import PackageIndex
+from zipcheck import ZipReject, parse, validate_archive
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 TMP_PREFIX = "upload-"
+
+
+@dataclass(frozen=True)
+class Mount:
+    name: str
+    version: int
+    package_id: str
+    package_size: int
+    created: str
+    request_id: str
 
 
 @dataclass(frozen=True)
@@ -39,21 +55,14 @@ class Snapshot:
     package_size: int
     created: str
     request_id: str
-    entries: tuple[dict, ...]
+    index: PackageIndex
 
     def files(self) -> list[dict]:
-        return [dict(e) for e in self.entries if not e["dir"]]
-
-    def as_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "version": self.version,
-            "package_id": self.package_id,
-            "package_size": self.package_size,
-            "created": self.created,
-            "request_id": self.request_id,
-            "files": self.files(),
-        }
+        return [
+            self.index.record(i)
+            for i in range(self.index.count)
+            if not self.index.is_dir[i]
+        ]
 
 
 class Conflict(Exception):
@@ -74,11 +83,24 @@ class Volume:
         os.makedirs(self.tmp_dir, exist_ok=True)
         self.lock = threading.RLock()
         self.generation = 0
-        self.mounts: dict[str, Snapshot] = {}
+        self.mounts: dict[str, Mount] = {}
         self.requests: dict[str, dict] = {}
+        # Shared, deduplicated indexes and read pins keyed by package id.
+        self._indexes: dict[str, PackageIndex] = {}
         self._pins: dict[str, int] = {}
+        self._vol_bytes: int | None = None
         self._load()
         self._sweep_startup()
+
+    # ---------------------------------------------------------------- paths
+    def package_path(self, package_id: str) -> str:
+        return os.path.join(self.packages_dir, package_id + ".zip")
+
+    def index_path(self, package_id: str) -> str:
+        return os.path.join(self.packages_dir, package_id + ".idx")
+
+    def _invalidate_vol_cache(self) -> None:
+        self._vol_bytes = None
 
     # ------------------------------------------------------------------ state
     def _load(self) -> None:
@@ -90,32 +112,44 @@ class Volume:
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            # Never trust a half-written state file; atomic replace makes this
-            # nearly impossible, but a corrupt state must not take the service
-            # down.  Confirmed mounts are simply lost, packages get swept.
+            # A half-written state must never take the service down; atomic
+            # replace makes this nearly impossible in practice.
             return
         self.generation = int(data.get("generation", 0))
         self.requests = {str(k): dict(v) for k, v in data.get("requests", {}).items()}
         for name, rec in data.get("mounts", {}).items():
-            pid = rec.get("package_id", "")
+            pid = str(rec.get("package_id", ""))
             path = self.package_path(pid)
             if not pid or not os.path.isfile(path):
                 continue
             try:
-                archive = parse(path)
+                index = self._load_index(pid, path)
             except ZipReject:
                 continue
-            snap = Snapshot(
+            self._indexes[pid] = index
+            self.mounts[name] = Mount(
                 name=name,
                 version=int(rec["version"]),
                 package_id=pid,
                 package_size=int(rec.get("package_size", os.path.getsize(path))),
                 created=str(rec.get("created", "")),
                 request_id=str(rec.get("request_id", "")),
-                entries=tuple(e.record for e in archive.entries),
             )
-            self.mounts[name] = snap
-            self.generation = max(self.generation, snap.version)
+            self.generation = max(self.generation, int(rec["version"]))
+
+    def _load_index(self, pid: str, blob_path: str) -> PackageIndex:
+        """Prefer the durable sidecar; otherwise parse headers (no inflation)."""
+        side = self.index_path(pid)
+        if os.path.isfile(side):
+            try:
+                with open(side, "rb") as f:
+                    return PackageIndex.load(f.read())
+            except (OSError, ValueError, zlib.error):
+                pass
+        archive = parse(blob_path)
+        index = PackageIndex.from_archive(archive)
+        self._write_index_sidecar(pid, index)
+        return index
 
     def _write_state(self) -> None:
         data = {
@@ -123,13 +157,13 @@ class Volume:
             "generation": self.generation,
             "mounts": {
                 name: {
-                    "version": s.version,
-                    "package_id": s.package_id,
-                    "package_size": s.package_size,
-                    "created": s.created,
-                    "request_id": s.request_id,
+                    "version": m.version,
+                    "package_id": m.package_id,
+                    "package_size": m.package_size,
+                    "created": m.created,
+                    "request_id": m.request_id,
                 }
-                for name, s in self.mounts.items()
+                for name, m in self.mounts.items()
             },
             "requests": self.requests,
         }
@@ -147,6 +181,7 @@ class Volume:
             os.close(fd)
         os.replace(tmp, self.state_path)
         self._fsync_dir(self.root)
+        self._invalidate_vol_cache()
 
     @staticmethod
     def _fsync_dir(path: str) -> None:
@@ -161,6 +196,19 @@ class Volume:
         finally:
             os.close(fd)
 
+    def _write_index_sidecar(self, pid: str, index: PackageIndex) -> None:
+        path = self.index_path(pid)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, index.dump())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        self._fsync_dir(self.packages_dir)
+        self._invalidate_vol_cache()
+
     def _sweep_startup(self) -> None:
         with self.lock:
             for name in os.listdir(self.tmp_dir):
@@ -168,182 +216,324 @@ class Volume:
                     os.unlink(os.path.join(self.tmp_dir, name))
                 except OSError:
                     pass
+            for name in os.listdir(self.packages_dir):
+                if name.endswith(".tmp"):
+                    try:
+                        os.unlink(os.path.join(self.packages_dir, name))
+                    except OSError:
+                        pass
             self._gc_locked()
 
-    # --------------------------------------------------------------- helpers
-    def package_path(self, package_id: str) -> str:
-        return os.path.join(self.packages_dir, package_id + ".zip")
+    # --------------------------------------------------------------------- GC
+    def _history_pids(self) -> set[str]:
+        return {str(r.get("package_id", "")) for r in self.requests.values()}
+
+    def _ensure_sidecar_locked(self, pid: str) -> None:
+        """Materialize the replay sidecar for *pid* if not already on disk.
+
+        Reuses the live in-memory index when available, otherwise parses the
+        blob's headers (no inflation), so the cost is paid only at reclamation.
+        """
+        side = self.index_path(pid)
+        if os.path.isfile(side):
+            return
+        index = self._indexes.get(pid)
+        if index is None:
+            index = PackageIndex.from_archive(parse(self.package_path(pid)))
+        self._write_index_sidecar(pid, index)
 
     def _gc_locked(self) -> None:
-        live = {s.package_id for s in self.mounts.values()}
+        """Reclaim blobs without mounts, pins or history; keep sidecars while
+        the request log still references the package (needed for replay)."""
         if not os.path.isdir(self.packages_dir):
             return
+        live_blobs = {m.package_id for m in self.mounts.values()}
+        history = self._history_pids()
+        changed = False
         for fname in os.listdir(self.packages_dir):
-            if not fname.endswith(".zip"):
-                continue
-            pid = fname[:-4]
-            if pid in live or self._pins.get(pid, 0) > 0:
-                continue
-            try:
-                os.unlink(os.path.join(self.packages_dir, fname))
-            except OSError:
-                pass
-
-    def volume_bytes(self) -> int:
-        total = 0
-        for base, _dirs, files in os.walk(self.root):
-            for fname in files:
+            path = os.path.join(self.packages_dir, fname)
+            if fname.endswith(".zip"):
+                pid = fname[:-4]
+                if pid in live_blobs or self._pins.get(pid, 0) > 0:
+                    continue
                 try:
-                    total += os.path.getsize(os.path.join(base, fname))
+                    if pid in history:
+                        # Preserve the replay listing before releasing bytes.
+                        self._ensure_sidecar_locked(pid)
+                    os.unlink(path)
+                    changed = True
                 except OSError:
                     pass
-        return total
+            elif fname.endswith(".idx"):
+                pid = fname[:-4]
+                if pid in history or pid in live_blobs:
+                    continue
+                try:
+                    os.unlink(path)
+                    changed = True
+                except OSError:
+                    pass
+        if changed:
+            self._invalidate_vol_cache()
+
+    # ---------------------------------------------------------------- counters
+    def volume_bytes(self) -> int:
+        with self.lock:
+            if self._vol_bytes is not None:
+                return self._vol_bytes
+            total = 0
+            for base, _dirs, files in os.walk(self.root):
+                for fname in files:
+                    try:
+                        total += os.path.getsize(os.path.join(base, fname))
+                    except OSError:
+                        pass
+            self._vol_bytes = total
+            return total
 
     def active_bytes(self) -> int:
         with self.lock:
-            return sum(s.package_size for s in self.mounts.values())
+            return sum(m.package_size for m in self.mounts.values())
 
-    def list_mounts(self) -> list[dict]:
+    def unique_bytes(self) -> int:
+        with self.lock:
+            return self._unique_bytes_locked()
+
+    def _unique_bytes_locked(self) -> int:
+        seen: set[str] = set()
+        total = 0
+        for m in self.mounts.values():
+            if m.package_id not in seen:
+                seen.add(m.package_id)
+                total += m.package_size
+        return total
+
+    # ---------------------------------------------------------------- listings
+    def list_mounts(self, expand: bool = False) -> list[dict]:
         with self.lock:
             out = []
+            active = self._active_bytes_locked()
+            volume = self.volume_bytes()
+            unique = self._unique_bytes_locked()
             for name in sorted(self.mounts):
-                snap = self.mounts[name]
-                out.append({
-                    "name": snap.name,
-                    "version": snap.version,
-                    "package_id": snap.package_id,
-                    "package_size": snap.package_size,
-                    "created": snap.created,
-                    "request_id": snap.request_id,
-                    "files": [dict(e) for e in snap.entries],
-                    "active_bytes": self.active_bytes(),
-                    "volume_bytes": self.volume_bytes(),
-                })
+                m = self.mounts[name]
+                index = self._indexes[m.package_id]
+                item = self._summary_locked(m, index, active, volume, unique)
+                if expand:
+                    item["files"] = [index.record(i) for i in range(index.count)]
+                out.append(item)
             return out
 
     def status(self) -> dict:
         with self.lock:
             return {
                 "generation": self.generation,
-                "mounts": [self._mount_summary(s) for _, s in sorted(self.mounts.items())],
-                "active_bytes": self.active_bytes(),
+                "mounts": [
+                    self._mount_summary(self.mounts[name])
+                    for name in sorted(self.mounts)
+                ],
+                "active_bytes": self._active_bytes_locked(),
+                "unique_bytes": self._unique_bytes_locked(),
                 "volume_bytes": self.volume_bytes(),
             }
 
-    @staticmethod
-    def _mount_summary(snap: Snapshot) -> dict:
+    def _active_bytes_locked(self) -> int:
+        return sum(m.package_size for m in self.mounts.values())
+
+    def _summary_locked(self, m: Mount, index: PackageIndex,
+                        active: int, volume: int, unique: int) -> dict:
         return {
-            "name": snap.name,
-            "version": snap.version,
-            "package_id": snap.package_id,
-            "package_size": snap.package_size,
-            "created": snap.created,
-            "file_count": sum(1 for e in snap.entries if not e["dir"]),
-            "total_uncompressed": sum(e["size"] for e in snap.entries),
+            "name": m.name,
+            "version": m.version,
+            "package_id": m.package_id,
+            "package_size": m.package_size,
+            "created": m.created,
+            "request_id": m.request_id,
+            "file_count": index.file_count(),
+            "entry_count": index.count,
+            "total_uncompressed": index.total_uncompressed,
+            "active_bytes": active,
+            "unique_bytes": unique,
+            "volume_bytes": volume,
         }
+
+    def _mount_summary(self, m: Mount) -> dict:
+        index = self._indexes[m.package_id]
+        return {
+            "name": m.name,
+            "version": m.version,
+            "package_id": m.package_id,
+            "package_size": m.package_size,
+            "created": m.created,
+            "request_id": m.request_id,
+            "file_count": index.file_count(),
+            "entry_count": index.count,
+            "total_uncompressed": index.total_uncompressed,
+        }
+
+    def query_files(self, name: str, prefix: bytes, needle: bytes,
+                    offset: int, limit: int | None,
+                    include_dirs: bool) -> tuple[Mount, PackageIndex, int, list[int]]:
+        with self.lock:
+            m = self.mounts.get(name)
+            if m is None:
+                raise NotFound("mount %r does not exist" % name)
+            index = self._indexes[m.package_id]
+            matched, page = index.query(prefix, needle, offset, limit, include_dirs)
+            return m, index, matched, page
+
+    def mount_snapshot(self, name: str) -> Snapshot:
+        with self.lock:
+            m = self.mounts.get(name)
+            if m is None:
+                raise NotFound("mount %r does not exist" % name)
+            return Snapshot(
+                name=m.name, version=m.version, package_id=m.package_id,
+                package_size=m.package_size, created=m.created,
+                request_id=m.request_id, index=self._indexes[m.package_id],
+            )
 
     # -------------------------------------------------------------- mutation
     def create_temp(self) -> tuple[str, "hashlib._Hash"]:
+        self._invalidate_vol_cache()
         path = os.path.join(self.tmp_dir, TMP_PREFIX + uuid.uuid4().hex)
         return path, hashlib.sha256()
 
     def commit(self, name: str, request_id: str, temp_path: str, digest: str,
                limit: int, expected_size: int) -> tuple[Snapshot, bool, bool]:
-        """Validate *temp_path* and mount it.
+        """Validate *temp_path* and publish it under *name*.
 
-        Returns ``(snapshot, replayed, created)``.  Raises ZipReject when the
-        package is invalid (nothing is changed and no publish number is used)
-        and Conflict when the request id was already used for different data.
+        Returns ``(snapshot, replayed, created)``.  Raises :class:`ZipReject`
+        for invalid packages (nothing changes, no publish number is consumed)
+        and :class:`Conflict` when the request id was already used for
+        different content or a different decompression limit.
         """
-        try:
-            archive = validate(temp_path, limit)
-        except ZipReject:
-            self._discard(temp_path)
-            raise
-        except BaseException:
-            self._discard(temp_path)
-            raise
-        real_size = os.path.getsize(temp_path)
-        if real_size != expected_size:
-            self._discard(temp_path)
-            raise ZipReject("truncated", "uploaded body length does not match", real_size)
-        if digest and not self._digest_matches(temp_path, digest):
-            self._discard(temp_path)
-            raise ZipReject("truncated", "upload checksum mismatch", 0)
-
         request_key = name + "\x00" + request_id
         fingerprint = "%s:%d" % (digest, limit)
         with self.lock:
             prior = self.requests.get(request_key)
             if prior is not None:
+                # Request-id semantics win over per-request limits: a replay
+                # with a different fingerprint is always a 409 and never
+                # consumes a publish number.
                 self._discard(temp_path)
                 if prior.get("fingerprint") != fingerprint:
                     raise Conflict(
-                        "request id %r was already used for different data" % request_id
+                        "request id %r was already used with different content "
+                        "or a different decompression limit" % request_id
                     )
-                # The replay reports the outcome recorded for the original
-                # request, even if the mount has been swapped or removed since.
-                pid = str(prior["package_id"])
-                entries: tuple[dict, ...] = ()
-                current = self.mounts.get(name)
-                if current is not None and current.package_id == pid:
-                    entries = current.entries
-                elif os.path.isfile(self.package_path(pid)):
-                    try:
-                        entries = tuple(e.record for e in parse(self.package_path(pid)).entries)
-                    except ZipReject:
-                        entries = ()
-                return (
-                    Snapshot(
-                        name,
-                        int(prior["version"]),
-                        pid,
-                        int(prior.get("package_size", 0)),
-                        str(prior.get("created", "")),
-                        request_id,
-                        entries,
-                    ),
-                    True,
-                    False,
-                )
-
-            existing = self.mounts.get(name)
-            created = existing is None
+                return self._replay_locked(name, request_id, prior), True, False
 
             blob = self.package_path(digest)
+            blob_present = os.path.isfile(blob)
+            known_index = self._indexes.get(digest)
+            if known_index is None and blob_present and os.path.isfile(self.index_path(digest)):
+                try:
+                    with open(self.index_path(digest), "rb") as f:
+                        known_index = PackageIndex.load(f.read())
+                except (OSError, ValueError, zlib.error):
+                    known_index = None
+
+            # Content-addressed blob already validated and indexed: no parse,
+            # no inflation, no index rebuild.  The per-request budget is still
+            # enforced against the recorded real uncompressed total.
+            if blob_present and known_index is not None:
+                self._discard(temp_path)
+                if known_index.total_uncompressed > limit:
+                    raise ZipReject(
+                        "limit_exceeded",
+                        "declared uncompressed size exceeds the decompression limit",
+                        0,
+                    )
+                reuse_index = known_index
+                head_only = None
+            else:
+                reuse_index = None
+
+        if reuse_index is None:
+            # Unknown content: header parse for structural 422s and the
+            # declared-size budget, then full inflation of every entry.
+            try:
+                head_only = parse(temp_path)
+            except ZipReject:
+                self._discard(temp_path)
+                raise
+            except BaseException:
+                self._discard(temp_path)
+                raise
+            real_size = os.path.getsize(temp_path)
+            if real_size != expected_size:
+                self._discard(temp_path)
+                raise ZipReject(
+                    "truncated", "uploaded body length does not match", real_size
+                )
+            if not self._digest_matches(temp_path, digest):
+                self._discard(temp_path)
+                raise ZipReject("truncated", "upload checksum mismatch", 0)
+            try:
+                declared_total = sum(e.usize for e in head_only.entries)
+                if declared_total > limit:
+                    self._discard(temp_path)
+                    raise ZipReject(
+                        "limit_exceeded",
+                        "declared uncompressed size exceeds the decompression limit",
+                        head_only.entries[0].data_offset
+                        if head_only.entries else 0,
+                    )
+                archive = validate_archive(head_only, temp_path, limit)
+            except ZipReject:
+                self._discard(temp_path)
+                raise
+            except BaseException:
+                self._discard(temp_path)
+                raise
+        else:
+            archive = None
+
+        real_size = os.path.getsize(blob) if reuse_index is not None else os.path.getsize(temp_path)
+
+        with self.lock:
+            existing = self.mounts.get(name)
+            created = existing is None
             if os.path.isfile(blob):
                 self._discard(temp_path)
             else:
-                # The upload was already fsynced to a temp file; rename it into
-                # place and make the directory entry durable before the state
-                # that references it is written.
+                # Upload was already fsynced to a temp file; move it into place
+                # and make the directory entry durable before referencing it.
                 os.replace(temp_path, blob)
                 self._fsync_dir(self.packages_dir)
 
+            if reuse_index is not None:
+                index = reuse_index
+            else:
+                index = PackageIndex.from_archive(archive)
+            self._indexes[digest] = index
+            # Persist the compact sidecar on first introduction so that a later
+            # identical upload (any mount) can reuse the validated index without
+            # re-inflating, and replay keeps working after blob reclamation.
+            if not os.path.isfile(self.index_path(digest)):
+                self._write_index_sidecar(digest, index)
+
             version = self.generation + 1
-            snap = Snapshot(
-                name=name,
-                version=version,
-                package_id=digest,
-                package_size=real_size,
-                created=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                request_id=request_id,
-                entries=tuple(e.record for e in archive.entries),
+            created_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            mount = Mount(
+                name=name, version=version, package_id=digest,
+                package_size=real_size, created=created_iso, request_id=request_id,
             )
-            self.mounts[name] = snap
+            self.mounts[name] = mount
             self.generation = version
             self.requests[request_key] = {
                 "fingerprint": fingerprint,
                 "version": version,
                 "package_id": digest,
                 "package_size": real_size,
-                "created": snap.created,
+                "created": created_iso,
             }
             try:
                 self._write_state()
             except BaseException:
-                # Roll back in-memory state so callers never observe an
-                # uncommitted publish number, then let the error surface.
+                # Roll back the in-memory publish so callers never observe an
+                # uncommitted generation.
                 if existing is None:
                     self.mounts.pop(name, None)
                 else:
@@ -352,7 +542,43 @@ class Volume:
                 self.generation = version - 1
                 raise
             self._gc_locked()
-            return snap, False, created
+            return Snapshot(
+                mount.name, mount.version, mount.package_id,
+                mount.package_size, mount.created, mount.request_id, index,
+            ), False, created
+
+    def _replay_locked(self, name: str, request_id: str, prior: dict) -> Snapshot:
+        """Rebuild the original publish outcome, even after an unmount/GC."""
+        pid = str(prior["package_id"])
+        index = self._indexes.get(pid)
+        if index is None:
+            blob = self.package_path(pid)
+            side = self.index_path(pid)
+            if os.path.isfile(side):
+                with open(side, "rb") as f:
+                    index = PackageIndex.load(f.read())
+            elif os.path.isfile(blob):
+                index = self._load_index(pid, blob)
+            else:
+                # Defensive: state and sidecar disagree. Keep the replay
+                # contract on publish numbers while reporting an empty list.
+                index = PackageIndex()
+        current = self.mounts.get(name)
+        if current is not None and current.package_id == pid:
+            mount = current
+        else:
+            mount = Mount(
+                name=name,
+                version=int(prior["version"]),
+                package_id=pid,
+                package_size=int(prior.get("package_size", 0)),
+                created=str(prior.get("created", "")),
+                request_id=request_id,
+            )
+        return Snapshot(
+            mount.name, mount.version, mount.package_id, mount.package_size,
+            mount.created, mount.request_id, index,
+        )
 
     @staticmethod
     def _digest_matches(path: str, expected: str) -> bool:
@@ -365,7 +591,8 @@ class Volume:
                 h.update(chunk)
         return h.hexdigest() == expected
 
-    def _discard(self, path: str) -> None:
+    @staticmethod
+    def _discard(path: str) -> None:
         try:
             os.unlink(path)
         except OSError:
@@ -381,31 +608,42 @@ class Volume:
             except BaseException:
                 self.mounts[name] = previous
                 raise
+            # Drop the heavy in-memory index when nothing else references it;
+            # the sidecar keeps the replay listing available.
+            if not any(m.package_id == previous.package_id for m in self.mounts.values()):
+                self._indexes.pop(previous.package_id, None)
             self._gc_locked()
 
     # ---------------------------------------------------------------- reader
     def acquire(self, name: str, path: str | None):
-        """Pin a mount (or the current package) and return (snapshot, file, record).
+        """Pin a package and return ``(snapshot, file, record)``.
 
-        ``path`` selects a file inside the archive.  The returned file object
-        is positioned at the start of the entry data and is safe to read while
-        the mount is swapped or unmounted.
+        The open handle keeps the blob readable through hot swaps and
+        unmounts; GC cannot remove a pinned package until it is released.
         """
         with self.lock:
-            snap = self.mounts.get(name)
-            if snap is None:
+            m = self.mounts.get(name)
+            if m is None:
                 raise NotFound("mount %r does not exist" % name)
+            index = self._indexes[m.package_id]
             record = None
             if path is not None:
-                record = next((e for e in snap.entries if e["name"] == path), None)
-                if record is None or record["dir"]:
+                i = index.find(path.encode("utf-8"))
+                if i < 0 or index.is_dir[i]:
                     raise NotFound("file %r does not exist" % path)
-            package = self.package_path(snap.package_id)
+                record = index.record(i)
+            package = self.package_path(m.package_id)
             try:
                 f = open(package, "rb")
             except OSError:
-                raise NotFound("package for mount %r is unavailable" % name) from None
-            self._pins[snap.package_id] = self._pins.get(snap.package_id, 0) + 1
+                raise NotFound(
+                    "package for mount %r is unavailable" % name
+                ) from None
+            self._pins[m.package_id] = self._pins.get(m.package_id, 0) + 1
+            snap = Snapshot(
+                m.name, m.version, m.package_id, m.package_size,
+                m.created, m.request_id, index,
+            )
             return snap, f, record
 
     def release(self, package_id: str) -> None:

@@ -16,10 +16,10 @@
   header { padding: 20px 24px 12px; border-bottom: 1px solid var(--line); }
   h1 { margin: 0 0 4px; font-size: 19px; font-weight: 600; }
   .sub { color: var(--dim); font-size: 12.5px; }
-  main { padding: 18px 24px 60px; max-width: 1180px; }
+  main { padding: 18px 24px 60px; max-width: 1240px; }
   .stats { display: flex; gap: 12px; flex-wrap: wrap; margin: 0 0 18px; }
   .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-          padding: 10px 14px; min-width: 170px; }
+          padding: 10px 14px; min-width: 160px; }
   .stat .k { color: var(--dim); font-size: 11.5px; text-transform: uppercase;
              letter-spacing: .04em; }
   .stat .v { font: 600 17px/1.4 var(--mono); margin-top: 3px; }
@@ -30,7 +30,7 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
           gap: 10px 14px; align-items: end; }
   label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
-  input[type=text], input[type=number], input[type=file] {
+  input[type=text], input[type=number], input[type=file], select {
     width: 100%; background: #0c1116; border: 1px solid var(--line); color: var(--text);
     border-radius: 6px; padding: 7px 9px; font: 13px var(--mono); }
   input[type=file] { padding: 5px; }
@@ -45,32 +45,40 @@
   .msg.bad { border-color: var(--bad); color: var(--bad); }
   .mount { border: 1px solid var(--line); border-radius: 8px; margin-top: 12px;
            overflow: hidden; }
-  .mount-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  .mount-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
                 padding: 11px 14px; background: #131a21; }
   .mount-head .name { font: 600 14px var(--mono); }
   .tag { font: 11px var(--mono); padding: 2px 7px; border-radius: 999px;
-         border: 1px solid var(--line); color: var(--dim); }
+         border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
   .tag.ver { color: var(--accent); border-color: #235068; }
   .spacer { flex: 1; }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+             padding: 10px 14px; border-top: 1px solid var(--line); background: #141c24; }
+  .filters input { width: auto; flex: 1 1 220px; min-width: 160px; }
+  .filters .page-size { flex: 0 0 110px; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td { text-align: left; padding: 6px 14px; border-top: 1px solid var(--line); }
   th { color: var(--dim); font-weight: 500; font-size: 11.5px; text-transform: uppercase;
-       letter-spacing: .03em; background: #131a21; }
+       letter-spacing: .03em; background: #131a21; position: sticky; top: 0; }
   td.num { font: 12px var(--mono); text-align: right; white-space: nowrap; }
   td.path { font: 12px var(--mono); word-break: break-all; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .empty { color: var(--dim); font-size: 13px; padding: 6px 0; }
+  .empty { color: var(--dim); font-size: 13px; padding: 10px 14px; }
+  .pager { display: flex; gap: 8px; align-items: center; padding: 9px 14px;
+           border-top: 1px solid var(--line); font: 12px var(--mono); color: var(--dim); }
+  .table-wrap { max-height: 460px; overflow: auto; }
   .preview { margin-top: 10px; border: 1px solid var(--line); border-radius: 8px;
              background: #0c1116; padding: 10px 12px; display: none; }
   .preview pre { margin: 0; max-height: 300px; overflow: auto; font: 12px/1.5 var(--mono);
                  white-space: pre-wrap; word-break: break-word; color: #b9c7d6; }
+  .spin { color: var(--dim); font-size: 12px; padding: 8px 14px; }
 </style>
 </head>
 <body>
 <header>
   <h1>离线手册挂载卷</h1>
-  <div class="sub">持久卷免解包挂载 · 上传前全量校验 · 换版与下载排空</div>
+  <div class="sub">持久卷免解包挂载 · 上传前全量校验 · 共享紧凑索引 · 换版与下载排空</div>
 </header>
 <main>
   <div class="stats" id="stats"></div>
@@ -85,7 +93,7 @@
                  pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}">
         </div>
         <div>
-          <label for="request-id">请求号（同号原样重交返原发布号）</label>
+          <label for="request-id">请求号（同号同参重交返原发布号）</label>
           <input id="request-id" type="text" placeholder="req-0001" required>
         </div>
         <div>
@@ -100,7 +108,7 @@
       <div class="row">
         <button id="upload-btn" type="submit">上传并挂载</button>
         <button id="refresh-btn" class="ghost" type="button">刷新</button>
-        <span class="sub">小于 64 MiB · 仅存储 / Deflate · 无加密与数据描述符</span>
+        <span class="sub">仅存储 / Deflate · 无加密与数据描述符 · 32 位 ZIP</span>
       </div>
     </form>
     <div class="msg" id="upload-msg"></div>
@@ -131,75 +139,129 @@ const fmt = (n) => {
 };
 const esc = (s) => String(s).replace(/[&<>"']/g, c => (
   {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
 const fileUrl = (m, p, kind) =>
-  `/mnt/${encodeURIComponent(m)}/${kind}/${p.split("/").map(encodeURIComponent).join("/")}`;
+  `/mnt/${encodeURIComponent(m)}/${kind}/${encPath(p)}`;
+
+// Per-mount browsing state: offset / page size / filters.
+const view = new Map();
+const stateOf = (name) => view.get(name) ||
+  (view.set(name, {offset: 0, limit: 500, prefix: "", q: "", files: 0}),
+   view.get(name));
 
 function stats(d) {
   const mounts = d.mounts || [];
   const active = d.active_bytes ?? 0;
+  const unique = d.unique_bytes ?? active;
   const volume = d.volume_bytes ?? 0;
   const files = mounts.reduce((a, m) => a + (m.file_count || 0), 0);
-  const ratio = active ? ((volume / active) * 100).toFixed(1) + "%" : "—";
+  const ratio = unique ? ((volume / unique) * 100).toFixed(1) + "%" : "—";
   $("#stats").innerHTML = [
-    ["挂载数", mounts.length],
-    ["发布号", "g" + (d.generation ?? 0)],
-    ["活跃包总长", fmt(active)],
-    ["卷总字节", fmt(volume)],
-    ["卷/活跃", ratio],
-    ["文件总数", files],
-  ].map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join("");
+    ["挂载数", mounts.length, ""],
+    ["发布号", "g" + (d.generation ?? 0), ""],
+    ["活跃包总长", fmt(active), "按挂载累计"],
+    ["在用唯一包", fmt(unique), "去重内容寻址"],
+    ["卷总字节", fmt(volume), "含索引侧车"],
+    ["卷/唯一", ratio, "上界 1.15 + 1MiB"],
+    ["文件总数", files, ""],
+  ].map(([k, v, s]) =>
+    `<div class="stat"><div class="k">${k}</div><div class="v">${esc(v)}</div>` +
+    (s ? `<small>${esc(s)}</small>` : "") + `</div>`).join("");
 }
 
-function fileTable(m) {
-  const files = (m.files || []).filter(f => !f.dir);
-  if (!files.length) return `<div class="empty" style="padding:10px 14px">空包</div>`;
-  const rows = files.map(f => `
-    <tr>
-      <td class="path">${esc(f.name)}</td>
-      <td class="num">${fmt(f.size)}</td>
-      <td class="num">${fmt(f.compressed_size)}</td>
-      <td class="num">${f.method === 0 ? "存储" : "Deflate"}</td>
-      <td class="num">${("0000000" + (f.crc32 >>> 0).toString(16)).slice(-8)}</td>
-      <td class="num">
-        <a href="${fileUrl(m.name, f.name, "preview")}" data-preview="${esc(m.name)}|${esc(f.name)}">预览</a>
-        &nbsp;<a href="${fileUrl(m.name, f.name, "file")}" download="${esc(f.name.split("/").pop())}">下载</a>
-      </td>
-    </tr>`).join("");
-  return `<table>
-    <thead><tr><th>路径</th><th style="text-align:right">解压大小</th>
-      <th style="text-align:right">压缩大小</th><th style="text-align:right">方法</th>
-      <th style="text-align:right">CRC32</th><th></th></tr></thead>
-    <tbody>${rows}</tbody></table>`;
-}
-
-function render(d) {
-  stats(d);
+function renderMounts(d) {
   const mounts = d.mounts || [];
   if (!mounts.length) {
     $("#mounts").innerHTML = `<div class="empty">尚未挂载任何包</div>`;
     return;
   }
-  $("#mounts").innerHTML = mounts.map(m => `
+  $("#mounts").innerHTML = mounts.map(m => {
+    const st = stateOf(m.name);
+    st.files = m.file_count || 0;
+    return `
     <div class="mount" data-name="${esc(m.name)}">
       <div class="mount-head">
         <span class="name">${esc(m.name)}</span>
         <span class="tag ver">发布号 ${m.version}</span>
-        <span class="tag">包 ${fmt(m.package_size)}</span>
-        <span class="tag">${m.file_count} 个文件</span>
-        <span class="tag">解压 ${fmt(m.total_uncompressed)}</span>
-        <span class="tag">${esc(m.package_id.slice(0, 12))}…</span>
+        <span class="tag">包长 ${fmt(m.package_size)}</span>
+        <span class="tag">${m.file_count} 文件 / ${m.entry_count} 条目</span>
+        <span class="tag">解压总量 ${fmt(m.total_uncompressed)}</span>
+        <span class="tag" title="${esc(m.package_id)}">${esc(m.package_id.slice(0, 12))}…</span>
         <span class="spacer"></span>
         <button class="ghost" data-unmount="${esc(m.name)}">卸载</button>
       </div>
-      ${fileTable(m)}
-    </div>`).join("");
+      <div class="filters">
+        <input type="text" placeholder="前缀筛选，如 docs/2026/" data-prefix="${esc(m.name)}"
+               value="${esc(st.prefix)}">
+        <input type="text" placeholder="路径包含关键字" data-q="${esc(m.name)}"
+               value="${esc(st.q)}">
+        <select class="page-size" data-limit="${esc(m.name)}">
+          ${[100, 500, 1000, 5000].map(n =>
+            `<option value="${n}"${st.limit === n ? " selected" : ""}>${n}/页</option>`).join("")}
+        </select>
+        <button class="ghost" data-apply="${esc(m.name)}" type="button">应用筛选</button>
+      </div>
+      <div class="table-wrap" id="table-${esc(m.name)}"><div class="spin">载入条目…</div></div>
+      <div class="pager" id="pager-${esc(m.name)}"></div>
+    </div>`;
+  }).join("");
+  for (const m of mounts) loadPage(m.name);
+}
+
+async function loadPage(name) {
+  const st = stateOf(name);
+  const params = new URLSearchParams({
+    offset: String(st.offset), limit: String(st.limit),
+  });
+  if (st.prefix) params.set("prefix", st.prefix);
+  if (st.q) params.set("q", st.q);
+  const box = $(`#table-${CSS.escape(name)}`);
+  const pager = $(`#pager-${CSS.escape(name)}`);
+  box.innerHTML = `<div class="spin">载入中…</div>`;
+  try {
+    const r = await fetch(`/mnt/${encodeURIComponent(name)}/files?${params}`,
+                          {cache: "no-store"});
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error?.message || r.status);
+    const files = j.data.files || [];
+    const pg = j.pagination;    if (!files.length) {
+      box.innerHTML = `<div class="empty">没有匹配的条目（共 ${pg.matched} 条匹配）</div>`;
+    } else {
+      box.innerHTML = `<table><thead><tr>
+        <th>路径</th><th style="text-align:right">解压大小</th>
+        <th style="text-align:right">压缩大小</th><th style="text-align:right">方法</th>
+        <th style="text-align:right">CRC32</th><th></th></tr></thead><tbody>` +
+        files.map(f => `<tr>
+          <td class="path">${esc(f.name)}${f.dir ? "/" : ""}</td>
+          <td class="num">${fmt(f.size)}</td>
+          <td class="num">${fmt(f.compressed_size)}</td>
+          <td class="num">${f.method === 0 ? "存储" : "Deflate"}</td>
+          <td class="num">${("0000000" + (f.crc32 >>> 0).toString(16)).slice(-8)}</td>
+          <td class="num">
+            <a href="${fileUrl(name, f.name, "preview")}" data-preview="${esc(name)}|${esc(f.name)}">预览</a>
+            &nbsp;<a href="${fileUrl(name, f.name, "file")}" download="${esc(f.name.split("/").pop())}">下载</a>
+          </td></tr>`).join("") + "</tbody></table>";
+    }
+    const start = pg.matched ? pg.offset + 1 : 0;
+    const end = pg.offset + pg.returned;
+    pager.innerHTML = `
+      <button class="ghost" data-page="${esc(name)}" data-dir="prev"
+              ${pg.offset === 0 ? "disabled" : ""} type="button">上一页</button>
+      <span>第 ${start}–${end} 条 · 匹配 ${pg.matched} 条${pg.has_more ? " · 还有更多" : ""}</span>
+      <button class="ghost" data-page="${esc(name)}" data-dir="next"
+              ${!pg.has_more ? "disabled" : ""} type="button">下一页</button>`;
+  } catch (e) {
+    box.innerHTML = `<div class="empty">载入失败：${esc(String(e))}</div>`;
+    pager.innerHTML = "";
+  }
 }
 
 async function refresh() {
   try {
     const r = await fetch("/api/mounts", {cache: "no-store"});
     const j = await r.json();
-    if (j.ok) render(j.data); else showMsg("bad", j.error?.message || "加载失败");
+    if (j.ok) { stats(j.data); renderMounts(j.data); }
+    else showMsg("bad", j.error?.message || "加载失败");
   } catch (e) { showMsg("bad", "无法连接服务: " + e); }
 }
 
@@ -234,9 +296,10 @@ $("#upload-form").addEventListener("submit", async (ev) => {
     try { j = await r.json(); } catch (_) {}
     if (r.ok && j && j.ok) {
       const d = j.data;
-      const verb = d.replayed ? "请求号重交，返回原发布号"
+      const verb = d.replayed ? "请求号重交，返回原发布号与原清单"
                  : d.created_mount ? "已新建挂载" : "已热换版";
       showMsg("ok", `${verb}：${d.name} 发布号 ${d.version}，${d.files.length} 个文件，包长 ${fmt(d.package_size)}`);
+      view.delete(name);
       await refresh();
     } else {
       const err = j && j.error ? j.error : {message: "HTTP " + r.status};
@@ -263,9 +326,28 @@ document.addEventListener("click", async (ev) => {
       const r = await fetch(`/mnt/${encodeURIComponent(name)}`, {method: "DELETE"});
       const j = await r.json();
       if (!j.ok) showMsg("bad", `卸载失败：${j.error?.message || r.status}`);
-      else showMsg("ok", `已卸载 ${name}`);
+      else { showMsg("ok", `已卸载 ${name}`); view.delete(name); }
     } catch (e) { showMsg("bad", "卸载失败: " + e); }
     await refresh();
+    return;
+  }
+  const pg = ev.target.closest("[data-page]");
+  if (pg) {
+    const name = pg.getAttribute("data-page");
+    const st = stateOf(name);
+    if (pg.getAttribute("data-dir") === "next") st.offset += st.limit;
+    else st.offset = Math.max(0, st.offset - st.limit);
+    await loadPage(name);
+    return;
+  }
+  const ap = ev.target.closest("[data-apply]");
+  if (ap) {
+    const name = ap.getAttribute("data-apply");
+    const st = stateOf(name);
+    st.offset = 0;
+    st.prefix = $(`[data-prefix="${CSS.escape(name)}"]`).value.trim();
+    st.q = $(`[data-q="${CSS.escape(name)}"]`).value.trim();
+    await loadPage(name);
     return;
   }
   const pv = ev.target.closest("[data-preview]");
@@ -285,6 +367,27 @@ document.addEventListener("click", async (ev) => {
       box.style.display = "block";
       box.scrollIntoView({behavior: "smooth", block: "nearest"});
     } catch (e) { showMsg("bad", "预览失败: " + e); }
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  const sel = ev.target.closest("[data-limit]");
+  if (sel) {
+    const name = sel.getAttribute("data-limit");
+    const st = stateOf(name);
+    st.limit = parseInt(sel.value, 10) || 500;
+    st.offset = 0;
+    loadPage(name);
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  const box = ev.target.closest && ev.target.closest("[data-prefix],[data-q]");
+  if (box) {
+    ev.preventDefault();
+    const name = box.getAttribute("data-prefix") || box.getAttribute("data-q");
+    $(`[data-apply="${CSS.escape(name)}"]`).click();
   }
 });
 

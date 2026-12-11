@@ -48,6 +48,15 @@ MAX_NAME = 64 * 1024
 MAX_EXTRA = 64 * 1024
 MAX_COMMENT = 0xFFFF
 
+# Fixed 46-byte central-directory record header (after the 4-byte signature):
+# 6 H + 3 I + 5 H + 2 I = 16 fields, 42 bytes.
+_CD_HEAD = struct.Struct("<HHHHHHIIIHHHHHII")
+assert _CD_HEAD.size == 42
+# Fixed 30-byte local file header (after the 4-byte signature):
+# 5 H + 3 I + 2 H = 10 fields, 26 bytes.
+_LOCAL_HEAD = struct.Struct("<HHHHHIIIHH")
+assert _LOCAL_HEAD.size == 26
+
 
 @dataclass
 class Entry:
@@ -250,29 +259,30 @@ def _parse_eocd(eocd: bytes, eocd_pos: int, size: int) -> tuple[int, int, int]:
 def _parse_central(f, count: int, cd_offset: int, cd_size: int,
                    eocd_pos: int) -> list[Entry]:
     entries: list[Entry] = []
-    pos = cd_offset
     cd_end = cd_offset + cd_size
     if cd_end > eocd_pos:
         raise ZipReject("overlap", "central directory overlaps the end record", cd_offset)
+    # One sequential read of the whole directory replaces a seek+read per entry
+    # (the hot path for archives with tens of thousands of small files).
+    f.seek(cd_offset)
+    blob = f.read(cd_size)
+    if len(blob) != cd_size:
+        raise ZipReject("truncated", "central directory is truncated", cd_offset + len(blob))
+    pos = 0
     for index in range(count):
-        if pos + 46 > cd_end:
-            raise ZipReject("truncated", "central directory entry is truncated", pos)
-        head = _read_exact(f, pos, 46, "central directory entry is truncated")
+        if pos + 46 > cd_size:
+            raise ZipReject("truncated", "central directory entry is truncated",
+                            cd_offset + pos)
+        head = blob[pos:pos + 46]
         if head[:4] != CD_SIG:
             raise ZipReject(
                 "central_directory", f"bad central directory signature for entry {index}",
-                pos,
+                cd_offset + pos,
             )
-        flags = _u16(head, 8)
-        method = _u16(head, 10)
-        crc = _u32(head, 16)
-        csize = _u32(head, 20)
-        usize = _u32(head, 24)
-        name_len = _u16(head, 28)
-        extra_len = _u16(head, 30)
-        comment_len = _u16(head, 32)
-        disk_start = _u16(head, 34)
-        local_offset = _u32(head, 42)
+        # One bulk unpack replaces nine per-field struct/unpack wrapper calls.
+        (_ver_made, ver_need, flags, method, _mt, _md, crc, csize, usize,
+         name_len, extra_len, comment_len, disk_start, _iattr, _eattr,
+         local_offset) = _CD_HEAD.unpack(head[4:])
         if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF or local_offset == 0xFFFFFFFF:
             field_off = (
                 20 if csize == 0xFFFFFFFF
@@ -280,23 +290,26 @@ def _parse_central(f, count: int, cd_offset: int, cd_size: int,
                 else 42
             )
             raise ZipReject(
-                "unsupported_zip64", "ZIP64 entries are not supported", pos + field_off
+                "unsupported_zip64", "ZIP64 entries are not supported",
+                cd_offset + pos + field_off,
             )
         if disk_start != 0:
-            raise ZipReject("multi_disk", "multi-disk archives are not supported", pos + 34)
+            raise ZipReject("multi_disk", "multi-disk archives are not supported",
+                            cd_offset + pos + 34)
         if name_len > MAX_NAME or extra_len > MAX_EXTRA or comment_len > MAX_COMMENT:
-            raise ZipReject("central_directory", "central directory lengths are invalid", pos)
+            raise ZipReject("central_directory", "central directory lengths are invalid",
+                            cd_offset + pos)
         var_len = name_len + extra_len + comment_len
-        if pos + 46 + var_len > cd_end:
+        if pos + 46 + var_len > cd_size:
             raise ZipReject(
-                "truncated", "central directory variable data is truncated", pos + 46
+                "truncated", "central directory variable data is truncated",
+                cd_offset + pos + 46,
             )
-        var = _read_exact(f, pos + 46, var_len,
-                          "central directory variable data is truncated")
-        raw_name = var[:name_len]
-        name = _decode_name(raw_name, flags, pos + 46)
+        var = blob[pos + 46:pos + 46 + var_len]
+        raw_name = bytes(var[:name_len])
+        name = _decode_name(raw_name, flags, cd_offset + pos + 46)
         is_dir = name.endswith("/")
-        canonical = _canonical(name, pos + 46)
+        canonical = _canonical(name, cd_offset + pos + 46)
         entries.append(
             Entry(
                 name=canonical,
@@ -311,11 +324,11 @@ def _parse_central(f, count: int, cd_offset: int, cd_size: int,
             )
         )
         pos += 46 + var_len
-    if pos != cd_end:
+    if pos != cd_size:
         raise ZipReject(
             "central_directory",
             "central directory size does not match its entries",
-            pos,
+            cd_offset + pos,
         )
     return entries
 
@@ -360,13 +373,8 @@ def _parse_local(f, size: int, entry: Entry) -> None:
     head = _read_exact(f, off, 30, "local file header is truncated")
     if head[:4] != LOCAL_SIG:
         raise ZipReject("bad_magic", "bad local file header signature", off)
-    flags = _u16(head, FLAGS_OFF)
-    method = _u16(head, METHOD_OFF)
-    crc = _u32(head, CRC_OFF)
-    csize = _u32(head, CSIZE_OFF)
-    usize = _u32(head, USIZE_OFF)
-    name_len = _u16(head, 26)
-    extra_len = _u16(head, 28)
+    (_ver, flags, method, _mt, _md, crc, csize, usize, name_len,
+     extra_len) = _LOCAL_HEAD.unpack(head[4:])
     if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:
         raise ZipReject("unsupported_zip64", "ZIP64 entries are not supported", off)
     if flags != entry.flags:
@@ -402,7 +410,12 @@ def _parse_local(f, size: int, entry: Entry) -> None:
         )
     if off + 30 + name_len + extra_len > size:
         raise ZipReject("truncated", "local file header name/extra is truncated", off + 30)
-    raw_name = _read_exact(f, off + 30, name_len, "local file header name is truncated")
+    # One extra read covers name + extra together instead of a second seek/read.
+    f.seek(off + 30)
+    var = f.read(name_len + extra_len)
+    if len(var) != name_len + extra_len:
+        raise ZipReject("truncated", "local file header name is truncated", off + 30)
+    raw_name = var[:name_len]
     if raw_name != entry.raw_name:
         raise ZipReject(
             "name_mismatch",
@@ -606,7 +619,17 @@ def validate(path: str, max_uncompressed: int) -> Archive:
     """Validate *path* completely.  Raises ZipReject on the first problem."""
     if max_uncompressed < 0:
         raise ZipReject("limit_exceeded", "decompression limit must not be negative", 0)
-    archive = parse(path)
+    return validate_archive(parse(path), path, max_uncompressed)
+
+
+def validate_archive(archive: Archive, path: str, max_uncompressed: int) -> Archive:
+    """Inflate every entry of an already-parsed archive and verify CRC/length.
+
+    Sharing the parsed :class:`Archive` with the caller avoids re-reading and
+    re-decoding the whole central directory on the hot upload path.
+    """
+    if max_uncompressed < 0:
+        raise ZipReject("limit_exceeded", "decompression limit must not be negative", 0)
     total = 0
     with open(path, "rb") as f:
         for entry in archive.entries:

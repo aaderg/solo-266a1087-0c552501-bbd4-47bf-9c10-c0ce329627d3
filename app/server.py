@@ -2,20 +2,27 @@
 
 Routes
 ------
-GET  /                        HTML console
-GET  /api/status              mounts, publish numbers, byte counters
-GET  /api/mounts              same payload used by the console
-POST /mnt/<name>              upload a package; headers X-Request-Id, X-Max-Uncompressed
-DELETE /mnt/<name>            unmount
-GET  /mnt/<name>/files        JSON file listing
-GET  /mnt/<name>/file/<p>     download (Range: bytes=a-b -> 206, bad range -> 416)
-GET  /mnt/<name>/preview/<p>  small inline preview
-GET  /healthz                 liveness
+GET  /                              HTML console
+GET  /api/status                    mounts, publish numbers, byte counters
+GET  /api/mounts                    light mount list (``?expand=files`` for the
+                                    old full-listing payload)
+POST /mnt/<name>                    upload a package; headers X-Request-Id,
+                                    X-Max-Uncompressed
+DELETE /mnt/<name>                  unmount
+GET  /mnt/<name>/files              paginated/filterable file listing
+       query: prefix, q, offset, limit, dirs
+GET  /mnt/<name>/file/<p>           download (single Range -> 206, else 416)
+GET  /mnt/<name>/preview/<p>        small inline preview
+GET  /mnt/<name>/info               same payload as /files (page 1)
+GET  /healthz                       liveness
+
+Listings stream as JSON so a large page only costs one page's worth of
+transient memory; the per-package index is shared across every mount and
+never duplicated per request beyond the records actually returned.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -40,6 +47,8 @@ DEFAULT_LIMIT = int(os.environ.get("DEFAULT_MAX_UNCOMPRESSED", 512 * 1024 * 1024
 PREVIEW_BYTES = 256 * 1024
 UPLOAD_CHUNK = 256 * 1024
 RESERVE_BYTES = 1 * 1024 * 1024
+DEFAULT_PAGE = 500
+MAX_PAGE = 10000
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -49,7 +58,7 @@ class BadRequest(Exception):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MountVol/1.0"
+    server_version = "MountVol/2.0"
     protocol_version = "HTTP/1.1"
 
     # ------------------------------------------------------------- utilities
@@ -106,6 +115,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method: str) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         try:
             if path in ("/", "/index.html") and method == "GET":
                 return self._static("index.html", "text/html; charset=utf-8")
@@ -114,7 +124,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status" and method == "GET":
                 return self._json(200, {"ok": True, "data": self.volume.status()})
             if path == "/api/mounts" and method == "GET":
-                return self._json(200, {"ok": True, "data": self.volume.list_mounts()})
+                expand = _first(query, "expand") in ("files", "1", "true")
+                return self._json(
+                    200, {"ok": True, "data": self.volume.list_mounts(expand)}
+                )
 
             parts = [p for p in path.split("/") if p]
             if len(parts) >= 2 and parts[0] == "mnt":
@@ -127,12 +140,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not rest and method == "DELETE":
                     return self._unmount(name)
                 if rest == ["files"] and method == "GET":
-                    return self._files(name)
+                    return self._files(name, query)
                 if len(rest) >= 2 and rest[0] in ("file", "preview") and method == "GET":
                     rel_path = "/".join(rest[1:])
                     return self._download(name, rel_path, preview=rest[0] == "preview")
                 if rest == ["info"] and method == "GET":
-                    return self._mount_info(name)
+                    return self._files(name, query)
             return self._error(404, "not_found", "no such route")
         except BadRequest as exc:
             return self._error(400, "bad_request", str(exc))
@@ -172,15 +185,104 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "data": {"name": name, "unmounted": True},
                          "status": self.volume.status()})
 
-    def _files(self, name: str) -> None:
-        matches = [m for m in self.volume.list_mounts() if m["name"] == name]
-        if not matches:
-            raise NotFound("mount %r does not exist" % name)
-        self._json(200, {"ok": True, "data": matches[0]})
+    # -------------------------------------------------------------- listings
+    @staticmethod
+    def _page_params(query: dict) -> tuple[bytes, bytes, int, int | None, bool]:
+        prefix = _first(query, "prefix", "").encode("utf-8")
+        needle = _first(query, "q", "").encode("utf-8")
+        try:
+            offset = max(0, int(_first(query, "offset", "0")))
+            limit_raw = _first(query, "limit")
+            if limit_raw is None or limit_raw == "":
+                # No explicit limit: return everything (legacy callers), but
+                # still streamed so the process never holds the whole JSON.
+                limit: int | None = None
+            else:
+                limit = int(limit_raw)
+                if limit < 0:
+                    raise ValueError
+                limit = min(limit, MAX_PAGE)
+        except ValueError:
+            raise BadRequest("offset/limit must be non-negative integers") from None
+        include_dirs = _first(query, "dirs") in ("1", "true", "yes")
+        return prefix, needle, offset, limit, include_dirs
 
-    def _mount_info(self, name: str) -> None:
-        self._files(name)
+    def _files(self, name: str, query: dict) -> None:
+        prefix, needle, offset, limit, include_dirs = self._page_params(query)
+        mount, index, matched, page = self.volume.query_files(
+            name, prefix, needle, offset, limit, include_dirs
+        )
+        payload_meta = {
+            "name": mount.name,
+            "version": mount.version,
+            "package_id": mount.package_id,
+            "package_size": mount.package_size,
+            "created": mount.created,
+            "request_id": mount.request_id,
+            "file_count": index.file_count(),
+            "entry_count": index.count,
+            "total_uncompressed": index.total_uncompressed,
+            "active_bytes": self.volume.active_bytes(),
+            "unique_bytes": self.volume.unique_bytes(),
+            "volume_bytes": self.volume.volume_bytes(),
+        }
+        pagination = {
+            "offset": offset,
+            "limit": limit,
+            "matched": matched,
+            "returned": len(page),
+            "has_more": limit is not None and offset + len(page) < matched,
+            "prefix": prefix.decode("utf-8", "replace"),
+            "q": needle.decode("utf-8", "replace"),
+        }
+        if self.command == "HEAD":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self._stream_files(payload_meta, pagination, index, page)
 
+    def _stream_files(self, meta: dict, pagination: dict,
+                      index, page: list[int]) -> None:
+        """Chunked JSON listing; only one page of records is materialized.
+
+        The legacy shape ``data.files`` is preserved (one page at a time);
+        ``pagination`` sits beside ``data`` for the paged console.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        w = self.wfile
+
+        def write_raw(text: str) -> None:
+            data = text.encode("utf-8")
+            w.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+
+        # {"ok":true,"data":{...meta...,"files":[ ... ]},"pagination":{...}}
+        meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+        # meta_json is an object; replace its closing brace with the files key.
+        write_raw('{"ok":true,"data":' + meta_json[:-1] + ',"files":[')
+        # Bulk column-to-JSON encoding keeps full listings cheap; emit in
+        # bounded chunks so a page never materializes the whole response twice.
+        CHUNK_RECORDS = 2048
+        emitted = 0
+        total = len(page)
+        while emitted < total:
+            window = page[emitted:emitted + CHUNK_RECORDS]
+            piece = index.records_json(window, skip_dirs=False)
+            if emitted and piece:
+                piece = "," + piece
+            write_raw(piece)
+            emitted += len(window)
+        page_json = json.dumps(pagination, ensure_ascii=False,
+                               separators=(",", ":"))
+        write_raw(']},"pagination":' + page_json + "}")
+        w.write(b"0\r\n\r\n")
+
+    # ---------------------------------------------------------------- upload
     def _upload(self, name: str) -> None:
         request_id = (self.headers.get("X-Request-Id") or "").strip()
         if not request_id or not REQUEST_RE.match(request_id):
@@ -287,8 +389,6 @@ class Handler(BaseHTTPRequestHandler):
                 start, end = parsed
                 status = 206
             elif rng and preview:
-                # A preview range is clamped to the preview window so the
-                # client can page through it without ever reading past it.
                 parsed = self._parse_range(rng, size, cap=addressable)
                 if parsed is None:
                     self.send_response(416)
@@ -417,6 +517,13 @@ class Handler(BaseHTTPRequestHandler):
                 break
             if not data and not out:
                 raise NotFound("package data ended early")
+
+
+def _first(query: dict, key: str, default: str | None = None) -> str | None:
+    values = query.get(key)
+    if not values:
+        return default
+    return values[0]
 
 
 def _disposition(filename: str) -> str:

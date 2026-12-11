@@ -30,12 +30,29 @@ python3 -I tools/make_samples.py samples
 | --- | --- | --- |
 | `POST` | `/mnt/<挂载名>` | 上传包；新建挂载或热换版 |
 | `DELETE` | `/mnt/<挂载名>` | 卸载 |
-| `GET` | `/mnt/<挂载名>/files` | 该挂载的文件清单与版本 |
+| `GET` | `/mnt/<挂载名>/files` | 分页/筛选清单，含发布号与字节统计 |
 | `GET` | `/mnt/<挂载名>/file/<路径>` | 下载；支持单段 `Range` |
 | `GET` | `/mnt/<挂载名>/preview/<路径>` | 前 256 KiB 文本预览 |
-| `GET` | `/api/status` | 各挂载发布号、活跃包总长、卷总字节 |
-| `GET` | `/api/mounts` | 控制台使用的列表数据 |
+| `GET` | `/api/status` | 各挂载发布号、活跃/唯一包总长、卷总字节 |
+| `GET` | `/api/mounts` | 控制台轻量列表（默认不含清单） |
 | `GET` | `/healthz` | 存活探针 |
+
+### 清单：`GET /mnt/<name>/files`
+
+大列表不再一次性灌入内存，支持服务端筛选与分页（响应以分块 JSON 流式返回，
+`data.files` 保持原结构，分页元信息在同级 `pagination` 字段）：
+
+| 查询参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `prefix` | 空 | 路径前缀筛选，如 `docs/2026/` |
+| `q` | 空 | 路径包含关键字（字节子串） |
+| `offset` | `0` | 跳过前 N 条匹配项 |
+| `limit` | 空=全部 | 单页条目数，上限 10000 |
+| `dirs` | 关 | 置 `1` 时同时返回目录条目 |
+
+`GET /api/mounts` 只返回每个挂载的汇总（发布号、文件/条目数、包长、解压总量、
+字节计数），需要旧版完整清单时加 `?expand=files`。网页控制台按挂载点独立筛选、
+分页浏览，并展示发布号、挂载统计与卷字节。
 
 ### 上传：`POST /mnt/<name>`
 
@@ -57,10 +74,23 @@ python3 -I tools/make_samples.py samples
 
 **请求号语义**
 
-* 同号、同内容（同 SHA-256 与同解压上限）重交：**原样返回原发布号**，
-  `replayed: true`，不消耗新号，挂载内容不变。
-* 同号、不同内容：`409 request_conflict`，不消耗新号，挂载不变。
+* 同号、同内容（同 SHA-256 与同解压上限）重交：**原样返回原发布号与原清单**，
+  `replayed: true`，不消耗新号，挂载内容不变。即使该挂载已卸载、包体已被回收，
+  仍可凭保留的紧凑索引侧车（`<sha>.idx`）重建原清单。
+* 同号、不同内容或不同解压上限：`409 request_conflict`，不消耗新号，挂载不变
+  （请求号语义优先于本次解压上限判定）。
 * 每成功发布一次，全局发布号 `generation` 加一，并在重启后继续递增。
+
+## 内存与性能模型
+
+* 每个**互异内容**只保留一份紧凑 `PackageIndex`（定宽 `array` 列 + 一份共享
+  名称字节块 + 排序索引），多个挂载点仅引用它；条目名查找为二分 O(log n)。
+* 挂载汇总与 `/api/mounts` 是 O(挂载数)，与条目数无关；清单按页流式序列化，
+  额外内存不随包长或解压量增长，只随当前返回页大小变化。
+* 相同内容（内容寻址 SHA-256）再次上传时复用已校验索引，跳过重复解压与建索引。
+* 压测 `tests/perf_bench.py` 复现目标场景：8 个各含 40000 个 Deflate 小文件的
+  互异包挂成 12 处（4 个各挂两处），完成挂载、每处一次完整 `/files`、
+  10 次 `/api/mounts` 与 600 次末段文件 `Range` 读，统计总用时与峰值 RSS。
 
 ## 校验规则与拒收
 
@@ -116,10 +146,12 @@ python3 -I tools/make_samples.py samples
 
 ## 持久化与崩溃恢复
 
-`state.json` 记录已确认的挂载与发布计数，采用“先 fsync 包、再原子替换状态”的
-顺序写入。**强停（SIGKILL）重启后只保留已确认状态**，发布号从已确认的最大值
-继续递增；临时上传与孤儿包在启动时清扫。内存中始终只保留头信息与固定大小缓冲，
-峰值内存不随包长或解压量增长。
+`state.json` 记录已确认的挂载、请求日志与发布计数，采用“先 fsync 包与索引侧车、
+再原子替换状态”的顺序写入。**强停（SIGKILL）重启后只保留已确认状态**，发布号从
+已确认的最大值继续递增；临时上传与孤儿包在启动时清扫。卸载回收包体时，若请求日志
+仍引用该包，则只保留体积很小的 `.idx` 侧车以支撑同号重交的原清单回放；无任何引用
+后侧车一并删除。内存中始终只保留紧凑索引与固定大小缓冲，峰值内存不随包长或解压量
+增长。
 
 ## 配置
 
@@ -133,7 +165,16 @@ python3 -I tools/make_samples.py samples
 ## 测试
 
 ```bash
-python3 -I tests/test_zipcheck.py    # 校验器单元测试
-python3 -I tests/test_service.py     # 端到端：上传/重交/冲突/换版/Range/排空/崩溃重启/内存上界
-./tests/run_all.sh                   # 两者
+python3 -I tests/test_zipcheck.py      # 校验器单元测试
+python3 -I tests/test_service.py       # 端到端：上传/重交/冲突/换版/Range/排空/崩溃重启/内存上界
+python3 -I tests/restart_race.py       # 随机点强停的崩溃一致性
+python3 -I tests/test_v2_semantics.py  # 卸载后同号回放、改参 409、侧车 GC 与磁盘上界
+python3 -I tests/perf_bench.py         # 8 包×4 万条目×12 挂载的用时/峰值 RSS 压测
+./tests/run_all.sh                     # 前四项
+```
+
+压测可对任意实现树运行以便对比：
+
+```bash
+python3 -I tests/perf_bench.py --app-dir /path/to/other/app
 ```
